@@ -1,0 +1,1296 @@
+import asyncio
+import re
+import sqlite3
+import time
+import logging
+import os
+import random
+import threading
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.keys import Keys
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
+from bs4 import BeautifulSoup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram import ReplyKeyboardMarkup, KeyboardButton
+import aiohttp
+from webdriver_manager.chrome import ChromeDriverManager
+from concurrent.futures import ThreadPoolExecutor
+from deep_translator import GoogleTranslator
+from telegram.request import HTTPXRequest
+from datetime import datetime
+import math
+from PIL import Image
+import io
+
+# Настройки
+CHAT_ID = "461678993"  # Главный админ
+TELEGRAM_TOKEN = "7807609118:AAFyNrFBD_26oLo9QqWNBG58Po5q_g-tmHw"
+LOGIN_URL = "https://login.1688.com"
+BASE_URL = "https://www.1688.com"
+USERNAME = "tb693832214567"
+PASSWORD = os.getenv("BOT_PASSWORD", "Qwerty$88")
+CHAT_PAGE_URL = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
+
+# Настройка логирования с поддержкой UTF-8
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+file_handler = logging.FileHandler('bot.log', encoding='utf-8')
+file_handler.setLevel(logging.INFO)
+file_handler.setFormatter(formatter)
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+console_handler.setFormatter(formatter)
+logger.handlers.clear()
+logger.addHandler(file_handler)
+logger.addHandler(console_handler)
+
+# Инициализация Telegram-бота
+app = Application.builder().token(TELEGRAM_TOKEN).request(HTTPXRequest(http_version="1.1")).build()
+
+# Настройки Selenium
+chrome_options = Options()
+chrome_options.add_argument("--no-sandbox")
+chrome_options.add_argument("--disable-dev-shm-usage")
+chrome_options.add_argument("--disable-gpu")
+chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+chrome_options.add_experimental_option("useAutomationExtension", False)
+user_agents = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:89.0) Gecko/20100101 Firefox/89.0"
+]
+chrome_options.add_argument(f"user-agent={random.choice(user_agents)}")
+chrome_options.add_argument("--window-size=1920,1080")
+chrome_options.add_argument("--start-maximized")
+chrome_options.add_argument("--disable-infobars")
+chrome_options.add_experimental_option("prefs", {
+    "profile.default_content_setting_values.notifications": 2,
+    "profile.default_content_setting_values.geolocation": 2,
+})
+
+# Глобальные переменные
+driver = None
+processed_sms_codes = set()
+awaiting_sms_code = False
+executor = ThreadPoolExecutor(max_workers=1)
+driver_lock = threading.Lock()
+is_authorized_flag = False
+last_cache_clear_time = time.time()
+
+# Подключение к базе данных SQLite
+conn = sqlite3.connect('requests.db', check_same_thread=False)
+cursor = conn.cursor()
+
+# Создание таблиц (если они еще не созданы)
+logger.info("Создание таблиц в базе данных...")
+cursor.execute('''CREATE TABLE IF NOT EXISTS requests (
+                    user_id TEXT,
+                    note TEXT,
+                    request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_url TEXT,
+                    quantity INTEGER,
+                    status TEXT,
+                    response TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )''')
+cursor.execute('''CREATE TABLE IF NOT EXISTS processed_sms_codes (
+                    code TEXT PRIMARY KEY,
+                    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )''')
+cursor.execute('''CREATE TABLE IF NOT EXISTS authorized_users (
+                    user_id TEXT PRIMARY KEY
+                )''')
+cursor.execute('''CREATE TABLE IF NOT EXISTS supplier_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT,
+                    note TEXT,
+                    product_url TEXT,
+                    message_text TEXT,
+                    chat_id TEXT,
+                    status TEXT DEFAULT 'sent',
+                    response TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )''')
+conn.commit()
+
+# Добавление столбца note, если он отсутствует
+def add_note_column_if_not_exists(table_name):
+    cursor.execute(f"PRAGMA table_info({table_name})")
+    columns = [col[1] for col in cursor.fetchall()]
+    if 'note' not in columns:
+        cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN note TEXT")
+        logger.info(f"Добавлен столбец note в {table_name}")
+    conn.commit()
+
+add_note_column_if_not_exists('requests')
+add_note_column_if_not_exists('supplier_messages')
+
+# Регулярные выражения
+URL_PATTERN = re.compile(r'https://detail\.1688\.com/offer/\d+\.html')
+REQUEST_PATTERN = re.compile(r'^"(.+)"\s*\n\s*(https://detail\.1688\.com/offer/\d+\.html)\s*\n\s*([^\n]+)$', re.MULTILINE)
+SMS_CODE_PATTERN_ALIBABA = re.compile(
+    r'【阿里巴巴中文站】您正在登录验证，验证码(\d{6})，切勿将验证码泄露于他人，本条验证码有效期15分钟。')
+SMS_CODE_PATTERN_STANDALONE = re.compile(r'^\d{6}$')
+
+# Инициализация переводчиков
+translator_zh_to_ru = GoogleTranslator(source='zh-CN', target='ru')
+translator_ru_to_zh = GoogleTranslator(source='ru', target='zh-CN')
+
+# Функция для проверки авторизации пользователя
+def is_authorized(chat_id):
+    if chat_id == CHAT_ID:
+        return True
+    cursor.execute("SELECT user_id FROM authorized_users WHERE user_id = ?", (chat_id,))
+    return cursor.fetchone() is not None
+
+# Определение клавиатур
+def get_admin_keyboard():
+    keyboard = [
+        [KeyboardButton("Отправить сообщение"), KeyboardButton("Список сообщений")],
+        [KeyboardButton("Перевести"), KeyboardButton("Помощь")],
+        [KeyboardButton("Авторизоваться"), KeyboardButton("Перезапустить драйвер")]
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+def get_user_keyboard():
+    keyboard = [
+        [KeyboardButton("Отправить сообщение"), KeyboardButton("Список сообщений")],
+        [KeyboardButton("Перевести"), KeyboardButton("Помощь")]
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+# Базовая проверка загрузки страницы
+def ensure_page_loaded_basic(driver, timeout=60):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located((By.TAG_NAME, "body"))
+        )
+        logger.info(f"{timestamp} Страница полностью загружена (базовая проверка)")
+        return True
+    except TimeoutException as e:
+        logger.error(f"{timestamp} Тайм-аут при загрузке: {str(e)}")
+        driver.save_screenshot(f"page_load_error_{timestamp.replace(':', '-')}.png")
+        return False
+
+# Проверка загрузки страницы с ключевыми элементами
+def ensure_page_loaded_with_elements(driver, timeout=60):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located((By.TAG_NAME, "body"))
+        )
+        key_selectors = [
+            (By.CLASS_NAME, "price-text"),
+            (By.CLASS_NAME, "price-info"),
+            (By.CLASS_NAME, "offer-attr-list"),
+            (By.CLASS_NAME, "title-text"),
+            (By.CLASS_NAME, "price-comp")
+        ]
+        for by, selector in key_selectors:
+            try:
+                if driver.find_element(by, selector):
+                    logger.info(f"{timestamp} Страница загружена: найден элемент {selector}")
+                    return True
+            except NoSuchElementException:
+                continue
+        logger.warning(f"{timestamp} Ключевые элементы не найдены")
+        return False
+    except TimeoutException as e:
+        logger.error(f"{timestamp} Тайм-аут загрузки: {str(e)}")
+        driver.save_screenshot(f"page_load_error_{timestamp.replace(':', '-')}.png")
+        return False
+
+# Проверка необходимости SMS-верификации
+def is_sms_verification_required(driver):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    logger.info(f"{timestamp} Проверяю SMS-верификацию, URL: {driver.current_url}")
+    if not ensure_page_loaded_basic(driver, timeout=60):
+        logger.error(f"{timestamp} Страница не загружена для SMS")
+        driver.save_screenshot(f"sms_verification_load_error_{timestamp.replace(':', '-')}.png")
+        return False
+    try:
+        iframes = driver.find_elements(By.TAG_NAME, "iframe")
+        for iframe in iframes:
+            driver.switch_to.frame(iframe)
+            logger.debug(f"{timestamp} Переключился на iframe: {iframe.get_attribute('id') or 'без ID'}")
+            if try_click_button(driver, timestamp):
+                driver.switch_to.default_content()
+                return True
+            driver.switch_to.default_content()
+    except Exception as e:
+        logger.debug(f"{timestamp} Ошибка iframe: {str(e)}")
+    if try_click_button(driver, timestamp):
+        return True
+    logger.error(f"{timestamp} Кнопка SMS не найдена")
+    driver.save_screenshot(f"sms_error_{timestamp.replace(':', '-')}.png")
+    return False
+
+def try_click_button(driver, timestamp):
+    send_code_selectors = [
+        (By.ID, "J_GetCode"),
+        (By.XPATH, "//button[contains(text(), '发送验证码')]"),
+        (By.XPATH, "//button[contains(text(), '获取短信校验码') or contains(text(), '获取验证码')]"),
+        (By.CSS_SELECTOR, "button.getcheckcode, button[class*='sms'], button[class*='code']"),
+        (By.XPATH, "//a[contains(text(), '获取短信校验码') or contains(text(), '获取验证码')]"),
+    ]
+    for by, selector in send_code_selectors:
+        try:
+            button = WebDriverWait(driver, 60).until(
+                EC.element_to_be_clickable((by, selector))
+            )
+            actions = ActionChains(driver)
+            actions.move_to_element(button).perform()
+            time.sleep(random.uniform(0.5, 1.5))
+            actions.click().perform()
+            logger.info(f"{timestamp} Кнопка SMS нажата: {selector}")
+            time.sleep(random.uniform(1, 3))
+            return True
+        except Exception as e:
+            logger.debug(f"{timestamp} Ошибка с кнопкой {selector}: |{str(e)}|")
+    return False
+
+# Ввод SMS-кода
+def submit_sms_code(driver, sms_code):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    logger.info(f"{timestamp} Ввод SMS-кода: {sms_code}")
+    try:
+        iframes = driver.find_elements(By.TAG_NAME, "iframe")
+        for iframe in iframes:
+            driver.switch_to.frame(iframe)
+            logger.debug(f"{timestamp} Переключился на iframe: {iframe.get_attribute('id') or 'без ID'}")
+            break
+        else:
+            logger.debug(f"{timestamp} Iframe не найден, работаю в основном окне")
+    except Exception as e:
+        logger.debug(f"{timestamp} Ошибка iframe: {str(e)}")
+    sms_input_selectors = [
+        (By.ID, "fm-sms-code"),
+        (By.XPATH, "//input[@placeholder='请输入短信验证码' or @placeholder='请输入验证码']"),
+        (By.CSS_SELECTOR, "input[placeholder*='验证码'], input[placeholder*='短信']"),
+        (By.XPATH, "//input[@type='text' and contains(@class, 'J_CodeInput')]"),
+        (By.XPATH, "//input[@type='tel' or @type='text']"),
+        (By.CSS_SELECTOR, "input[name*='code']"),
+    ]
+    sms_input = None
+    for by, selector in sms_input_selectors:
+        try:
+            sms_input = WebDriverWait(driver, 60).until(
+                EC.element_to_be_clickable((by, selector))
+            )
+            logger.info(f"{timestamp} Поле SMS найдено: {selector}")
+            break
+        except TimeoutException:
+            logger.debug(f"{timestamp} Поле не найдено: {selector}")
+    if not sms_input:
+        logger.error(f"{timestamp} Поле SMS не найдено")
+        driver.save_screenshot(f"sms_input_error_{timestamp.replace(':', '-')}.png")
+        driver.switch_to.default_content()
+        return False
+    try:
+        sms_input.clear()
+        time.sleep(random.uniform(0.3, 0.8))
+        sms_input.send_keys(sms_code)
+        sms_input.send_keys(Keys.ENTER)
+        logger.info(f"{timestamp} SMS-код отправлен: {sms_code}")
+    except Exception as e:
+        logger.error(f"{timestamp} Ошибка ввода SMS: {str(e)}")
+        driver.save_screenshot(f"sms_input_error_{timestamp.replace(':', '-')}.png")
+        driver.switch_to.default_content()
+        return False
+    driver.switch_to.default_content()
+    return True
+
+def human_like_easing(t):
+    if t < 0.3:
+        return 3 * t * t
+    elif t < 0.7:
+        return 0.5 - 0.5 * math.cos(math.pi * (t - 0.3) / 0.4)
+    else:
+        return 1 - 2 * (1 - t) * (1 - t)
+
+def handle_login_slider_verification(driver):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    logger.info(f"{timestamp} Проверка наличия слайдер-капчи на логине")
+    try:
+        slider = WebDriverWait(driver, 5).until(
+            EC.presence_of_element_located((By.ID, "nc_1_n1z"))
+        )
+        logger.info(f"{timestamp} Слайдер-капча найдена, начинаю обработку")
+        iframes = driver.find_elements(By.TAG_NAME, "iframe")
+        for iframe in iframes:
+            driver.switch_to.frame(iframe)
+            try:
+                slider = WebDriverWait(driver, 5).until(
+                    EC.presence_of_element_located((By.ID, "nc_1_n1z"))
+                )
+                logger.info(f"{timestamp} Слайдер найден в iframe")
+                break
+            except TimeoutException:
+                driver.switch_to.default_content()
+                continue
+        else:
+            slider = WebDriverWait(driver, 5).until(
+                EC.presence_of_element_located((By.ID, "nc_1_n1z"))
+            )
+            logger.info(f"{timestamp} Слайдер найден в основном окне")
+        WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, "nc_1_n1z")))
+        track = driver.find_element(By.XPATH, "//div[contains(@class, 'nc_scale')]")
+        track_width = track.size['width']
+        logger.info(f"{timestamp} Ширина трека: {track_width}")
+        actions = ActionChains(driver)
+        actions.drag_and_drop_by_offset(slider, track_width, 0).perform()
+        logger.info(f"{timestamp} Слайдер перемещён на {track_width} пикселей")
+        driver.switch_to.default_content()
+        time.sleep(2)
+        try:
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, "J_GetCode"))
+            )
+            logger.info(f"{timestamp} Элементы SMS-верификации найдены")
+            return True
+        except TimeoutException:
+            logger.error(f"{timestamp} SMS-верификация не появилась после капчи")
+            return False
+    except TimeoutException:
+        logger.info(f"{timestamp} Слайдер-капча не найдена, продолжаю авторизацию")
+        driver.switch_to.default_content()
+        return True
+    except Exception as e:
+        logger.error(f"{timestamp} Ошибка обработки капчи: {str(e)}")
+        driver.switch_to.default_content()
+        return False
+
+def handle_slider_verification(driver):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    max_attempts = 20
+    for attempt in range(max_attempts):
+        if ensure_page_loaded_with_elements(driver, timeout=5):
+            logger.info(f"{timestamp} Капча уже пройдена (попытка {attempt + 1})")
+            return True
+        try:
+            time.sleep(random.uniform(0.3, 0.7))
+            slider = WebDriverWait(driver, 5).until(
+                EC.presence_of_element_located((By.XPATH, "//span[contains(@class, 'btn_slide')]"))
+            )
+            slider = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.XPATH, "//span[contains(@class, 'btn_slide')]"))
+            )
+            track = driver.find_element(By.XPATH, "//div[contains(@class, 'nc_scale')]")
+            track_width = track.size['width']
+            logger.info(f"{timestamp} Попытка {attempt + 1}: Ширина трека {track_width}")
+            actions = ActionChains(driver)
+            actions.click_and_hold(slider).perform()
+            total_time = random.uniform(1.8, 2.2)
+            start_time = time.time()
+            current_pos = 0
+            while current_pos < track_width:
+                elapsed = time.time() - start_time
+                if elapsed >= total_time:
+                    break
+                t = elapsed / total_time
+                target_pos = track_width * human_like_easing(t)
+                step = min(target_pos - current_pos, 5)
+                if step > 0:
+                    actions.move_by_offset(step, random.uniform(-1, 1)).perform()
+                    current_pos += step
+                    time.sleep(0.01)
+            if current_pos < track_width:
+                actions.move_by_offset(track_width - current_pos, 0).perform()
+            actions.release().perform()
+            logger.info(f"{timestamp} Слайдер отпущен")
+            if ensure_page_loaded_with_elements(driver, timeout=5):
+                logger.info(f"{timestamp} Капча пройдена")
+                return True
+        except (TimeoutException, NoSuchElementException):
+            logger.debug(f"{timestamp} С slider не найден или тайм-аут, проверяю загрузку")
+            if ensure_page_loaded_with_elements(driver, timeout=5):
+                logger.info(f"{timestamp} Капча уже пройдена")
+                return True
+        except Exception as e:
+            logger.error(f"{timestamp} Ошибка капчи: {str(e)}")
+            driver.save_screenshot(f"captcha_error_{timestamp.replace(':', '-')}.png")
+    logger.error(f"{timestamp} Капча не пройдена после {max_attempts} попыток")
+    driver.save_screenshot(f"captcha_error_{timestamp.replace(':', '-')}.png")
+    return False
+
+def load_page_with_slider_check(driver, url, max_retries=3):
+    with driver_lock:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"{timestamp} Загрузка {url}, попытка {attempt + 1}")
+                driver.get(url)
+                if ensure_page_loaded_basic(driver):
+                    if handle_slider_verification(driver):
+                        return True
+            except Exception as e:
+                logger.error(f"{timestamp} Ошибка загрузки: {str(e)}")
+            time.sleep(2)
+        logger.error(f"{timestamp} Не удалось загрузить страницу после {max_retries} попыток")
+        return False
+
+async def run_selenium_operation(func, *args, **kwargs):
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(executor, lambda: func(*args, **kwargs))
+    except Exception as e:
+        logger.error(f"Ошибка Selenium: {str(e)}")
+        return False
+
+def init_driver():
+    global driver
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if driver is None:
+        try:
+            service = Service(ChromeDriverManager().install())
+            driver = webdriver.Chrome(service=service, options=chrome_options)
+            driver.set_page_load_timeout(120)
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": """
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                """
+            })
+            window_size = driver.get_window_size()
+            logger.info(f"{timestamp} Размер окна: {window_size['width']}x{window_size['height']}")
+        except Exception as e:
+            logger.error(f"{timestamp} Ошибка инициализации: {str(e)}")
+            driver = None
+    return driver
+
+async def restart_driver(update, context):
+    global driver
+    chat_id = str(update.message.chat_id)
+    if chat_id != CHAT_ID:
+        await update.message.reply_text("Эта функция доступна только главному админу.", reply_markup=get_user_keyboard())
+        return
+    if driver:
+        driver.quit()
+        driver = None
+    driver = init_driver()
+    if driver:
+        await update.message.reply_text("Драйвер перезапущен успешно.", reply_mark=get_admin_keyboard())
+    else:
+        await update.message.reply_text("Не удалось перезапустить драйвер.", reply_markup=get_admin_keyboard())
+
+async def login(update, context):
+    global driver, awaiting_sms_code, is_authorized_flag
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    chat_id = str(update.message.chat_id)
+    if chat_id != CHAT_ID:
+        await update.message.reply_text("Эта функция доступна только главному админу.", reply_markup=get_user_keyboard())
+        return
+    await update.message.reply_text("Начинаю авторизацию...", reply_markup=get_admin_keyboard())
+    driver = init_driver()
+    if not driver:
+        await update.message.reply_text("Не удалось открыть браузер.", reply_markup=get_admin_keyboard())
+        return 
+    with driver_lock:
+        try:
+            driver.get(LOGIN_URL)
+            if not ensure_page_loaded_basic(driver):
+                await update.message.reply_text("Ошибка загрузки страницы", reply_markup=get_admin_keyboard())
+                return
+            login_input = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, 'fm-login-id'))
+            )
+            login_input.clear()
+            time.sleep(random.uniform(0.3, 0.8))
+            login_input.send_keys(USERNAME)
+            password_input = WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.ID, 'fm-login-password'))
+            )
+            password_input.clear()
+            time.sleep(random.uniform(0.3, 0.8))
+            password_input.send_keys(PASSWORD)
+            login_button = WebDriverWait(driver, 10).until(
+                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(), '登录')]"))
+            )
+            actions = ActionChains(driver)
+            actions.move_to_element(login_button).perform()
+            time.sleep(random.uniform(0.5, 1.5))
+            actions.click().perform()
+            logger.info(f"{timestamp} Кнопка '登录' нажата")
+            time.sleep(2)
+            if not handle_login_slider_verification(driver):
+                await update.message.reply_text("Не удалось пройти капчу.", reply_markup=get_admin_keyboard())
+                return
+            if is_sms_verification_required(driver):
+                awaiting_sms_code = True
+                asyncio.create_task(sms_code_timeout(300, update))
+                await context.bot.send_message(chat_id=CHAT_ID, text="Введите SMS-код.", reply_markup=get_admin_keyboard())
+                return
+            else:
+                await update.message.reply_text("Авторизация успешна или SMS не требуется.", reply_markup=get_admin_keyboard())
+                is_authorized_flag = True
+        except Exception as e:
+            logger.error(f"{timestamp} Ошибка логина: {str(e)}")
+            await update.message.reply_text("Ошибка авторизации.", reply_markup=get_admin_keyboard())
+            return
+
+async def sms_code_timeout(timeout=300, update=None):
+    global awaiting_sms_code
+    await asyncio.sleep(timeout)
+    if awaiting_sms_code:
+        awaiting_sms_code = False
+        if update:
+            chat_id = str(update.message.chat_id)
+            await update.message.reply_text("SMS-код не получен. Попробуйте снова.", reply_markup=get_admin_keyboard() if chat_id == CHAT_ID else get_user_keyboard())
+
+async def handle_sms_message(update, context):
+    global awaiting_sms_code, driver, is_authorized_flag
+    message_text = update.message.text.strip()
+    sms_code = None
+    if SMS_CODE_PATTERN_ALIBABA.search(message_text):
+        sms_code = SMS_CODE_PATTERN_ALIBABA.search(message_text).group(1)
+    elif SMS_CODE_PATTERN_STANDALONE.match(message_text):
+        sms_code = message_text
+    if not sms_code or not awaiting_sms_code:
+        return
+    cursor.execute("SELECT code FROM processed_sms_codes WHERE code = ?", (sms_code,))
+    if cursor.fetchone():
+        await update.message.reply_text(f"Код {sms_code} уже использован.", reply_markup=get_admin_keyboard())
+        return
+    if await run_selenium_operation(submit_sms_code, driver, sms_code):
+        awaiting_sms_code = False
+        cursor.execute("INSERT INTO processed_sms_codes (code) VALUES (?)", (sms_code,))
+        conn.commit()
+        await update.message.reply_text("Авторизация успешна.", reply_markup=get_admin_keyboard())
+        is_authorized_flag = True
+    else:
+        await update.message.reply_text("Ошибка ввода кода. Попробуйте снова.", reply_markup=get_admin_keyboard())
+
+async def convert_to_rub(price_cny):
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.get("https://api.exchangerate-api.com/v4/latest/CNY") as response:
+                data = await response.json()
+                rate = data['rates']['RUB']
+                return float(price_cny) * rate
+        except Exception as e:
+            logger.error(f"Ошибка конвертации: {str(e)}")
+            return None
+
+def extract_attributes(driver, translator):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    attributes = {}
+    try:
+        try:
+            expand_button = WebDriverWait(driver, 5).until(
+                EC.element_to_be_clickable(
+                    (By.XPATH, '//button[contains(@class, "ant-btn") and contains(., "展开全部")]'))
+            )
+            expand_button.click()
+            time.sleep(2)
+            logger.info(f"{timestamp} Кнопка '展开全部' нажата")
+        except (TimeoutException, NoSuchElementException):
+            logger.info(f"{timestamp} Кнопка '展开全部' не найдена, продолжаем без неё")
+
+        soup = BeautifulSoup(driver.page_source, 'html.parser')
+
+        table = soup.select_one('.ant-descriptions-view table')
+        if table:
+            rows = table.select('tr.ant-descriptions-row')
+            for row in rows:
+                cells = row.select('th.ant-descriptions-item-label, td.ant-descriptions-item-content')
+                for i in range(0, len(cells), 2):
+                    key = cells[i].text.strip()
+                    value = cells[i + 1].text.strip()
+                    attributes[translator.translate(key)] = translator.translate(value)
+            logger.info(f"{timestamp} Характеристики извлечены из таблицы")
+        else:
+            attr_items = soup.select(".offer-attr-list .offer-attr-item")
+            for item in attr_items:
+                key = item.select_one(".offer-attr-item-name")
+                value = item.select_one(".offer-attr-item-value")
+                if key and value:
+                    attributes[translator.translate(key.text.strip())] = translator.translate(value.text.strip())
+            logger.info(f"{timestamp} Характеристики извлечены из .offer-attr-list")
+
+        return attributes
+    except Exception as e:
+        logger.error(f"{timestamp} Ошибка характеристик: {str(e)}")
+        return {}
+
+async def parse_product_page(driver, url, quantity):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not await run_selenium_operation(load_page_with_slider_check, driver, url):
+        return {'error': "Не удалось загрузить страницу"}
+    try:
+        if not ensure_page_loaded_with_elements(driver, timeout=60):
+            logger.error(f"{timestamp} Страница не содержит ключевых элементов")
+            return {'error': "Страница загрузилась, но ключевые элементы не найдены"}
+        soup = BeautifulSoup(driver.page_source, 'html.parser')
+        title_selectors = [
+            '.title-content h1',
+            '.title-text',
+            'h1.title',
+            'div.title h1',
+        ]
+        title = None
+        for selector in title_selectors:
+            title_elem = soup.select_one(selector)
+            if title_elem:
+                title = translator_zh_to_ru.translate(title_elem.text.strip())
+                logger.info(f"{timestamp} Название найдено с селектором: {selector}")
+                break
+        if not title:
+            title = "Не указано"
+            logger.warning(f"{timestamp} Название не найдено ни одним селектором")
+        moq = "Не указано"
+        moq_p_new = soup.select_one('p[data-spm-anchor-id="a261y.7663282.mainPrice.i0.3f31ab5b2jdUoo"]')
+        if moq_p_new and "起批" in moq_p_new.text:
+            moq_match = re.search(r'(\d+)', moq_p_new.text)
+            if moq_match:
+                moq = int(moq_match.group(1))
+                logger.info(f"{timestamp} MOQ из нового <p>: {moq} шт")
+        else:
+            moq_p = soup.find('p', string=re.compile(r'\d+件起批'))
+            if moq_p:
+                moq_match = re.search(r'(\d+)', moq_p.text)
+                if moq_match:
+                    moq = int(moq_match.group(1))
+                    logger.info(f"{timestamp} MOQ из общего <p>: {moq} шт")
+        price_container = soup.select_one('.od-pc-offer-price-contain')
+        prices = []
+        moq_values = []
+        if price_container:
+            discount_price = None
+            discount_elem = price_container.select_one('.on-hand-price .price-text')
+            if discount_elem:
+                price_text = discount_elem.text.strip().replace(',', '')
+                try:
+                    discount_price = float(price_text)
+                    prices.append(('Скидка', discount_price))
+                    logger.info(f"{timestamp} Скидочная цена: {discount_price} RMB")
+                except ValueError:
+                    logger.warning(f"{timestamp} Не удалось распарсить скидочную цену: {price_text}")
+            normal_price_elems = price_container.select('.price-column:not(.on-hand-price) .price-text')
+            normal_prices = []
+            for elem in normal_price_elems:
+                price_text = elem.text.strip().replace(',', '')
+                try:
+                    price = float(price_text)
+                    normal_prices.append(price)
+                    logger.info(f"{timestamp} Обычная цена: {price} RMB")
+                except ValueError:
+                    logger.warning(f"{timestamp} Не удалось распарсить обычную цену: {price_text}")
+            if normal_prices:
+                if len(normal_prices) == 1:
+                    prices.append(('Обычная', normal_prices[0]))
+                else:
+                    prices.append(('Обычная (мин)', min(normal_prices)))
+                    prices.append(('Обычная (макс)', max(normal_prices)))
+            if moq == "Не указано":
+                moq_elems = price_container.select('.price-column:not(.on-hand-price) .unit-text')
+                for elem in moq_elems:
+                    moq_text = elem.text.strip()
+                    if '起批' in moq_text:
+                        moq_match = re.search(r'(\d+)', moq_text)
+                        if moq_match:
+                            moq_value = int(moq_match.group(1))
+                            moq_values.append(moq_value)
+                            logger.info(f"{timestamp} MOQ из .price-column: {moq_value} шт")
+        else:
+            price_comps = soup.select('.price-comp')
+            if price_comps:
+                for comp in price_comps:
+                    price_elem = comp.select_one('.price-info')
+                    if price_elem:
+                        price_text = ''.join(
+                            [span.text for span in price_elem.select('span') if span.text != '¥']).strip()
+                        try:
+                            price = float(price_text)
+                            moq_elem = comp.select_one('p span')
+                            moq_text = moq_elem.text.strip() if moq_elem else "Не указано"
+                            prices.append((f'Цена для {moq_text}', price))
+                            moq_match = re.search(r'(\d+)', moq_text)
+                            if moq_match:
+                                moq_values.append(int(moq_match.group(1)))
+                            logger.info(f"{timestamp} Цена для '{moq_text}': {price} RMB")
+                        except ValueError:
+                            logger.warning(f"{timestamp} Не удалось распарсить цену: {price_text}")
+            else:
+                price_elem = soup.select_one('.price-info.currency')
+                if price_elem:
+                    price_text = ''.join([span.text for span in price_elem.select('span') if span.text != '¥']).strip()
+                    try:
+                        price = float(price_text)
+                        prices.append(('Обычная', price))
+                        logger.info(f"{timestamp} Одиночная цена: {price} RMB")
+                    except ValueError:
+                        logger.warning(f"{timestamp} Не удалось распарсить одиночную цену: {price_text}")
+        if not prices:
+            logger.warning(f"{timestamp} Цены не найдены")
+            return {'error': "Цены не найдены"}
+        if moq == "Не указано" and moq_values:
+            moq = min(moq_values)
+        attributes = await run_selenium_operation(extract_attributes, driver, translator_zh_to_ru)
+        weight = None
+        volume = None
+        for key, value in attributes.items():
+            if 'вес' in key.lower():
+                try:
+                    weight_match = re.search(r'(\d+,\d+|\d+\.\d+|\d+)\s*кг', value, re.IGNORECASE)
+                    if weight_match:
+                        weight_text = weight_match.group(1).replace(',', '.')
+                        weight = float(weight_text)
+                        logger.info(f"{timestamp} Вес найден: {weight} кг")
+                except (AttributeError, ValueError):
+                    logger.warning(f"{timestamp} Не удалось распарсить вес из: {value}")
+            if 'размер' in key.lower() or 'объем' in key.lower():
+                try:
+                    dims_text = re.findall(r'(\d+,\d+|\d+\.\d+|\d+)', value)
+                    dims = [float(d.replace(',', '.')) for d in dims_text]
+                    if len(dims) == 3:
+                        volume = (dims[0] * dims[1] * dims[2]) / 1000000
+                        logger.info(f"{timestamp} Объем рассчитан: {volume} м³")
+                except (AttributeError, ValueError):
+                    logger.warning(f"{timestamp} Не удалось распарсить размеры из: {value}")
+        total_weight = weight * quantity if weight else None
+        total_volume = volume * quantity if volume else None
+        density = total_weight / total_volume if total_weight and total_volume else None
+        prices_result = []
+        for price_type, price_cny in prices:
+            price_rub = await convert_to_rub(price_cny)
+            total_price_cny = price_cny * quantity
+            total_price_rub = price_rub * quantity if price_rub else None
+            prices_result.append({
+                'type': price_type,
+                'price_cny': price_cny,
+                'price_rub': price_rub,
+                'total_price_cny': total_price_cny,
+                'total_price_rub': total_price_rub
+            })
+        return {
+            'title': title,
+            'prices': prices_result,
+            'moq': moq,
+            'description': "Характеристики:\n" + "\n".join(
+                f"{k}: {v}" for k, v in attributes.items()) if attributes else "Не найдено",
+            'total_weight': total_weight,
+            'total_volume': total_volume,
+            'density': density
+        }
+    except Exception as e:
+        logger.error(f"{timestamp} Ошибка парсинга: {str(e)}")
+        return {'error': f"Ошибка парсинга: {str(e)}"}
+
+async def process_product_request(update, note, url, quantity):
+    global driver
+    chat_id = str(update.message.chat_id)
+    if not driver:
+        driver = init_driver()
+        if not driver:
+            await update.message.reply_text("Не удалось открыть браузер.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+            return
+    product_info = await parse_product_page(driver, url, quantity)
+    if 'error' in product_info:
+        await update.message.reply_text(f"Ошибка: {product_info['error']}", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        cursor.execute("INSERT INTO requests (user_id, note, product_url, quantity, status) VALUES (?, ?, ?, ?, ?)", (str(update.message.from_user.id), note, url, quantity, "failed"))
+        conn.commit()
+        return
+    price_lines = []
+    for price in product_info['prices']:
+        price_lines.append(f"• {price['type']}: {price['price_rub']:.2f} ₽ (~{price['price_cny']:.2f} RMB)")
+    price_text = "\n".join(price_lines) if price_lines else "Цены не найдены"
+    if 'total_weight' in product_info:
+        total_weight_str = f"{product_info['total_weight']:.2f} кг" if product_info['total_weight'] else "не найдено"
+        total_volume_str = f"{product_info['total_volume']:.3f} м³" if product_info['total_volume'] else "не найдено"
+        density_str = f"{product_info['density']:.1f} кг/м³" if product_info['density'] else "не найдено"
+        weight_volume_text = (
+            f"Вес и объем для {quantity} шт:\n"
+            f"• Общий вес: {total_weight_str}\n"
+            f"• Общий объем: {total_volume_str}\n"
+            f"• Плотность: {density_str}\n\n"
+        )
+    else:
+        weight_volume_text = ""
+    sku_details = []
+    for price in product_info['prices']:
+        total_price_str = f"{price['total_price_rub']:.2f} ₽ (~{price['total_price_cny']:.2f} RMB)" if price['total_price_rub'] else f"{price['total_price_cny']:.2f} RMB"
+        sku_details.append(
+            f"• SKU: {price['type']}\n"
+            f"• Общая цена: {total_price_str}"
+        )
+    sku_details_text = "\n\n".join(sku_details)
+    response = (
+        f"**Информация о товаре ({note})**\n\n"
+        f"• Название: {product_info['title']}\n\n"
+        f"• Цена за штуку:\n"
+        f"{price_text}\n\n"
+        f"• Минимальное количество заказа: {product_info['moq']} шт\n\n"
+        f"Описание:\n"
+        f"{product_info['description']}\n\n"
+        f"{weight_volume_text}"
+        f"Цены для {quantity} шт:\n"
+        f"{sku_details_text}"
+    )
+    await update.message.reply_text(response, reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    cursor.execute(
+        "INSERT INTO requests (user_id, note, product_url, quantity, status, response) VALUES (?, ?, ?, ?, ?, ?)",
+        (str(update.message.from_user.id), note, url, quantity, "processed", response))
+    conn.commit()
+
+async def start(update, context):
+    chat_id = str(update.message.chat_id)
+    if not is_authorized(chat_id):
+        await update.message.reply_text("Вы не авторизованы для использования этого бота.", reply_markup=get_user_keyboard())
+        return
+    keyboard = get_admin_keyboard() if chat_id == CHAT_ID else get_user_keyboard()
+    await update.message.reply_text(
+        "Бот запущен. Выберите действие из меню ниже.",
+        reply_markup=keyboard
+    )
+
+async def add_user(update, context):
+    main_admin_id = CHAT_ID
+    if str(update.message.chat_id) != main_admin_id:
+        await update.message.reply_text("Только главный админ может добавлять пользователей.", reply_markup=get_user_keyboard())
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Используйте: /add <user_id>", reply_markup=get_admin_keyboard())
+        return
+    new_user_id = context.args[0]
+    cursor.execute("INSERT OR IGNORE INTO authorized_users (user_id) VALUES (?)", (new_user_id,))
+    conn.commit()
+    await update.message.reply_text(f"Пользователь {new_user_id} добавлен.", reply_markup=get_admin_keyboard())
+
+async def translate_text(update, context):
+    chat_id = str(update.message.chat_id)
+    if not is_authorized(chat_id):
+        await update.message.reply_text("Вы не авторизованы.", reply_markup=get_user_keyboard())
+        return
+    if len(context.args) < 1:
+        await update.message.reply_text("Использование: /translate <текст>", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        return
+    text = ' '.join(context.args)
+    translated_text = translator_ru_to_zh.translate(text)
+    await update.message.reply_text(f"Перевод на китайский: {translated_text}", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+
+def get_chat_id(driver, max_attempts=3):
+    for attempt in range(1, max_attempts + 1):
+        try:
+            chat_element = WebDriverWait(driver, 15).until(
+                EC.presence_of_element_located((By.XPATH, "//div[@class='conversation-item active']"))
+            )
+            chat_id = chat_element.get_attribute("id")
+            logger.info(f"chat_id получен: {chat_id}")
+            return chat_id
+        except (TimeoutException, NoSuchElementException, StaleElementReferenceException) as e:
+            logger.warning(f"Попытка {attempt}: Не удалось получить chat_id: {str(e)}")
+            if attempt == max_attempts:
+                raise Exception("Не удалось получить chat_id после нескольких попыток")
+            time.sleep(2)
+
+def send_supplier_message(driver, user_id, note, product_url, message_text='Здравствуйте, уточните наличие и условия доставки', max_attempts=3):
+    attempt = 1
+    while attempt <= max_attempts:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            while len(driver.window_handles) > 1:
+                driver.switch_to.window(driver.window_handles[1])
+                driver.close()
+            driver.switch_to.window(driver.window_handles[0])
+            driver.get(product_url)
+            WebDriverWait(driver, 60).until(
+                lambda d: d.execute_script("return document.readyState") == "complete"
+            )
+            logger.info(f"{timestamp} Попытка {attempt}: Страница загружена")
+            chat_button = None
+            try:
+                chat_button = WebDriverWait(driver, 60).until(
+                    EC.element_to_be_clickable((By.XPATH, '//*[@id="toolbarListElement"]/a[1]'))
+                )
+                logger.info(f"{timestamp} Попытка {attempt}: Кнопка чата найдена по старому селектору")
+            except (TimeoutException, NoSuchElementException):
+                try:
+                    chat_button = WebDriverWait(driver, 60).until(
+                        EC.element_to_be_clickable((By.XPATH, '//a[@class="action-item" and contains(., "客服")]'))
+                    )
+                    logger.info(f"{timestamp} Попытка {attempt}: Кнопка чата найдена по новому селектору")
+                except (TimeoutException, NoSuchElementException):
+                    raise Exception("Кнопка чата не найдена ни по одному селектору")
+            chat_button.click()
+            logger.info(f"{timestamp} Попытка {attempt}: Кнопка чата нажата")
+            try:
+                web_version_button = WebDriverWait(driver, 5).until(
+                    EC.element_to_be_clickable((By.XPATH, '/html/body/div[11]/button[1]'))
+                )
+                web_version_button.click()
+                logger.info(f"{timestamp} Попытка {attempt}: Веб-версия выбрана (старый селектор)")
+            except (NoSuchElementException, TimeoutException):
+                try:
+                    web_version_button = WebDriverWait(driver, 5).until(
+                        EC.element_to_be_clickable((By.XPATH, '//button[contains(., "优先使用网页版")]'))
+                    )
+                    web_version_button.click()
+                    logger.info(f"{timestamp} Попытка {attempt}: Веб-версия выбрана (новый селектор)")
+                except (NoSuchElementException, TimeoutException):
+                    logger.info(f"{timestamp} Попытка {attempt}: Нет всплывающего окна, продолжаем")
+            WebDriverWait(driver, 60).until(EC.number_of_windows_to_be(2))
+            driver.switch_to.window(driver.window_handles[1])
+            logger.info(f"{timestamp} Попытка {attempt}: Переключено на чат")
+            WebDriverWait(driver, 60).until(
+                lambda d: d.execute_script("return document.readyState") == "complete"
+            )
+            logger.info(f"{timestamp} Попытка {attempt}: Чат загружен")
+            iframe = WebDriverWait(driver, 60).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "iframe[src*='def_cbu_web_im_core']"))
+            )
+            driver.switch_to.frame(iframe)
+            logger.info(f"{timestamp} Попытка {attempt}: В iframe чата")
+            chat_id = get_chat_id(driver)
+            if not chat_id:
+                raise Exception("Не удалось получить chat_id")
+            cursor.execute(
+                "INSERT INTO supplier_messages (user_id, note, product_url, message_text, chat_id) VALUES (?, ?, ?, ?, ?)",
+                (user_id, note, product_url, message_text, chat_id))
+            conn.commit()
+            logger.info(
+                f"{timestamp} Попытка {attempt}: Данные сохранены: user_id={user_id}, note={note}, product_url={product_url}, chat_id={chat_id}")
+            input_field = WebDriverWait(driver, 60).until(
+                EC.element_to_be_clickable((By.XPATH, "//div[@class='editBox']//pre[@contenteditable='true']"))
+            )
+            driver.execute_script("arguments[0].focus();", input_field)
+            input_field.clear()
+            input_field.send_keys(message_text)
+            time.sleep(3)
+            logger.info(f"{timestamp} Попытка {attempt}: Текст '{message_text}' введён")
+            driver.execute_script("arguments[0].focus();", input_field)
+            input_field.send_keys(Keys.ENTER)
+            logger.info(f"{timestamp} Попытка {attempt}: Enter нажат один раз")
+            time.sleep(1)
+            driver.switch_to.default_content()
+            driver.close()
+            driver.switch_to.window(driver.window_handles[0])
+            logger.info(f"{timestamp} Попытка {attempt}: Чат закрыт")
+            return True
+        except Exception as e:
+            logger.error(f"{timestamp} Попытка {attempt}: Ошибка: {str(e)}")
+            attempt += 1
+            time.sleep(5)
+            if attempt > max_attempts:
+                logger.error(f"{timestamp} Все попытки исчерпаны")
+                return False
+    return False
+
+async def send_message(update, context):
+    chat_id = str(update.message.chat_id)
+    if not is_authorized(chat_id):
+        await update.message.reply_text("Вы не авторизованы.", reply_markup=get_user_keyboard())
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Использование: /send <note> <product_url> [message_text]", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        return
+    note = context.args[0]
+    product_url = context.args[1]
+    message_text = ' '.join(context.args[2:]) if len(context.args) > 2 else 'Здравствуйте, уточните наличие и условия доставки'
+    if not URL_PATTERN.match(product_url):
+        await update.message.reply_text("Неверный URL товара.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        return
+    if not is_authorized_flag:
+        await update.message.reply_text("Бот не авторизован.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        return
+    global driver
+    if not driver:
+        driver = init_driver()
+        if not driver:
+            await update.message.reply_text("Не удалось открыть браузер.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+            return
+    await update.message.reply_text("Отправляю сообщение поставщику...", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    with driver_lock:
+        success = await run_selenium_operation(send_supplier_message, driver, chat_id, note, product_url, message_text)
+    if success:
+        await update.message.reply_text("Сообщение успешно отправлено.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    else:
+        await update.message.reply_text("Ошибка при отправке сообщения.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+
+async def list_messages(update, context):
+    chat_id = str(update.message.chat_id)
+    if not is_authorized(chat_id):
+        await update.message.reply_text("Вы не авторизованы для использования этого бота.", reply_markup=get_user_keyboard())
+        return
+    cursor.execute(
+        "SELECT note, product_url, message_text, status, response, created_at FROM supplier_messages WHERE user_id = ? ORDER BY created_at DESC",
+        (chat_id,))
+    rows = cursor.fetchall()
+    if not rows:
+        await update.message.reply_text("У вас нет отправленных сообщений.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        return
+    response = "Ваши отправленные сообщения:\n\n"
+    for note, product_url, message_text, status, response_text, created_at in rows:
+        response += f"• Заметка: {note}\n"
+        response += f"• Товар: {product_url}\n"
+        response += f" Сообщение: {message_text}\n"
+        response += f" Статус: {status}\n"
+        response += f" Ответ: {response_text or 'Нет ответа'}\n"
+        response += f" Дата: {created_at}\n\n"
+    await update.message.reply_text(response, reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+
+async def background_response_checker(context):
+    global driver, is_authorized_flag, driver_lock, CHAT_PAGE_URL, logger
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not is_authorized_flag:
+        logger.info(f"{timestamp} Ожидаю авторизацию...")
+        return
+    logger.info(f"{timestamp} Запускаю проверку ответов поставщиков")
+    if not driver_lock.acquire(blocking=False):
+        logger.info(f"{timestamp} Драйвер занят, пропускаю")
+        return
+    try:
+        driver.get(CHAT_PAGE_URL)
+        if not ensure_page_loaded_basic(driver, timeout=60):
+            logger.error(f"{timestamp} Не удалось загрузить страницу")
+            return
+        time.sleep(10)
+        iframe = WebDriverWait(driver, 60).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "iframe[src*='def_cbu_web_im_core']"))
+        )
+        driver.switch_to.frame(iframe)
+        logger.info(f"{timestamp} Переключился на iframe чата")
+        unread_conversations = driver.find_elements(By.XPATH,
+                                                    "//div[contains(@class, 'conversation-item') and .//div[@class='unread-badge']]")
+        if not unread_conversations:
+            logger.info(f"{timestamp} Новых сообщений не найдено")
+            driver.switch_to.default_content()
+            return
+        for conv in unread_conversations:
+            chat_id = conv.get_attribute("id")
+            logger.info(f"{timestamp} Проверка чата: {chat_id}")
+            unread_count_elem = conv.find_element(By.XPATH, ".//div[@class='unread-badge']")
+            unread_count_text = unread_count_elem.text.strip()
+            try:
+                unread_count = int(unread_count_text)
+            except ValueError:
+                unread_count = 0
+                logger.warning(
+                    f"{timestamp} Не удалось распарсить количество непрочитанных сообщений: {unread_count_text}")
+            conv.click()
+            time.sleep(5)
+            messages = driver.find_elements(By.XPATH, "//pre[@class='edit' and @contenteditable='false']")
+            text_message_count = len(messages)
+            if text_message_count < unread_count:
+                logger.info(
+                    f"{timestamp} Обнаружено несоответствие: {text_message_count} текстовых сообщений, но {unread_count} непрочитанных. Вероятно, есть изображения.")
+                chat_area = driver.find_element(By.CLASS_NAME, "message-list")
+                location = chat_area.location
+                size = chat_area.size
+                screenshot = driver.get_screenshot_as_png()
+                img = Image.open(io.BytesIO(screenshot))
+                left = location['x']
+                top = location['y']
+                right = left + size['width']
+                bottom = top + size['height']
+                chat_screenshot = img.crop((left, top, right, bottom))
+                screenshot_path = f"chat_screenshot_{chat_id}_{timestamp.replace(':', '-')}.png"
+                chat_screenshot.save(screenshot_path)
+                cursor.execute(
+                    "SELECT user_id FROM supplier_messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (chat_id,))
+                result = cursor.fetchone()
+                if result:
+                    user_id = result[0]
+                    await context.bot.send_photo(chat_id=user_id, photo=open(screenshot_path, 'rb'),
+                                                 caption="В чате есть изображения или другие типы сообщений. Вот скриншот чата.")
+                    os.remove(screenshot_path)
+            if messages:
+                last_message = messages[-1].text.strip()
+                cursor.execute(
+                    "SELECT user_id, note, product_url, message_text FROM supplier_messages WHERE chat_id = ? AND status = 'sent' ORDER BY created_at DESC LIMIT 1",
+                    (chat_id,))
+                result = cursor.fetchone()
+                if result and last_message != result[3]:
+                    user_id, note, product_url, sent_message = result
+                    translated_message = translator_zh_to_ru.translate(last_message)
+                    logger.info(f"{timestamp} Новый ответ в чате {chat_id} для товара {product_url}: {last_message}")
+                    await context.bot.send_message(chat_id=user_id,
+                                                   text=f"Новое сообщение от поставщика в чате ({note}) {product_url}:\n{last_message} ({translated_message})",
+                                                   reply_markup=get_user_keyboard() if user_id != CHAT_ID else get_admin_keyboard())
+                    cursor.execute(
+                        "UPDATE supplier_messages SET status = 'responded', response = ? WHERE chat_id = ? AND status = 'sent'",
+                        (last_message, chat_id))
+                    conn.commit()
+    except Exception as e:
+        logger.error(f"{timestamp} Ошибка проверки: {str(e)}")
+    finally:
+        driver.switch_to.default_content()
+        driver_lock.release()
+
+async def handle_button(update, context):
+    global awaiting_sms_code
+    chat_id = str(update.message.chat_id)
+    if not is_authorized(chat_id):
+        await update.message.reply_text("Вы не авторизованы для использования этого бота.", reply_markup=get_user_keyboard())
+        return
+    text = update.message.text
+    if awaiting_sms_code:
+        await handle_sms_message(update, context)
+        return
+    if text == "Отправить сообщение":
+        context.user_data['awaiting_send_input'] = True
+        await update.message.reply_text(
+            "Пожалуйста, отправьте заметку, URL и сообщение в формате:\n"
+            "\"заметка\"\nhttps://detail.1688.com/offer/123456789.html\nСообщение поставщику",
+            reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard()
+        )
+    elif text == "Список сообщений":
+        await list_messages(update, context)
+    elif text == "Перевести":
+        context.user_data['awaiting_translate_input'] = True
+        await update.message.reply_text("Отправьте текст для перевода на китайский.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    elif text == "Помощь":
+        if chat_id == CHAT_ID:
+            help_text = (
+                "Доступные действия:\n"
+                "• Отправить сообщение - Отправить сообщение поставщику\n"
+                "• Список сообщений - Показать список отправленных сообщений\n"
+                "• Перевести - Перевести текст на китайский\n"
+                "• Помощь - Показать это сообщение\n"
+                "• Авторизоваться - Авторизоваться на 1688.com\n"
+                "• Перезапустить драйвер - Перезапустить драйвер Selenium\n"
+                "• Парсинг - Для парсинга отправьте сообщение боту в формате:\n"
+                "  \"Заметка\"\n"
+                "  https://detail.1688.com/offer/123456789.html\n"
+                "  Количество"
+            )
+        else:
+            help_text = (
+                "Доступные действия:\n"
+                "• Отправить сообщение - Отправить сообщение поставщику\n"
+                "• Список сообщений - Показать список всех сообщений\n"
+                "• Перевести - Перевести текст на китайский\n"
+                "• Помощь - Показать это сообщение\n"
+                "• Парсинг - Для парсинга отправьте сообщение, где каждый пункт начинается с новой строки, в формате:\n"
+                "\"Заметка\"\n"
+                "https://detail.1688.com/offer/123456789.html\n"
+                "Количество\n"
+                "Например:\n"
+                "\"Перчатки\"\n"
+                "https://detail.1688.com/offer/123456789.html\n"
+                "100\n\n"
+                "Для авторизации узнайте свой ID у бота @getmyid_bot и отправьте этот ID админу @Werinto."
+            )
+        await update.message.reply_text(help_text, reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    elif text == "Авторизоваться" and chat_id == CHAT_ID:
+        await login(update, context)
+    elif text == "Перезапустить драйвер" and chat_id == CHAT_ID:
+        await restart_driver(update, context)
+    elif context.user_data.get('awaiting_send_input', False):
+        context.user_data['awaiting_send_input'] = False
+        match = REQUEST_PATTERN.match(text)
+        if not match:
+            await update.message.reply_text(
+                "Неверный формат. Используйте:\n"
+                "\"заметка\"\nhttps://detail.1688.com/offer/123456789.html\nСообщение поставщику",
+                reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard()
+            )
+            return
+        note, url, message_text = match.groups()
+        if not is_authorized_flag:
+            await update.message.reply_text("Бот не авторизован.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+            return
+        global driver
+        if not driver:
+            driver = init_driver()
+            if not driver:
+                await update.message.reply_text("Не удалось открыть браузер.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+                return
+        await update.message.reply_text("Отправляю сообщение поставщику...", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        with driver_lock:
+            success = await run_selenium_operation(send_supplier_message, driver, chat_id, note, url, message_text)
+        if success:
+            await update.message.reply_text("Сообщение успешно отправлено.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        else:
+            await update.message.reply_text("Ошибка при отправке сообщения.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    elif context.user_data.get('awaiting_translate_input', False):
+        context.user_data['awaiting_translate_input'] = False
+        translated_text = translator_ru_to_zh.translate(text)
+        await update.message.reply_text(f"Перевод на китайский: {translated_text}", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+    else:
+        match = REQUEST_PATTERN.match(text)
+        if match:
+            note, url, quantity = match.groups()
+            try:
+                quantity = int(quantity)
+                await update.message.reply_text("Начинаю парсинг...", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+                await process_product_request(update, note, url, quantity)
+            except ValueError:
+                await update.message.reply_text(
+                    "Неверный формат количества. Используйте целое число.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard())
+        else:
+            await update.message.reply_text(
+                "Неизвестная команда или неверный формат. Используйте меню.", reply_markup=get_user_keyboard() if chat_id != CHAT_ID else get_admin_keyboard()
+            )
+
+def clear_browser_cache():
+    try:
+        driver.execute_cdp_cmd("Network.clearBrowserCache", {})
+        logger.info("Браузерный кэш очищен")
+    except Exception as e:
+        logger.error(f"Ошибка при очистке кэша: {str(e)}")
+
+def monitor_driver():
+    global last_cache_clear_time, is_authorized_flag
+    while True:
+        time.sleep(1800)  # Проверка каждые 30 минут
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not is_authorized_flag:
+            logger.info(f"{timestamp} Ожидаю авторизацию перед проверкой драйвера")
+            continue
+        if driver_lock.acquire(blocking=False):
+            try:
+                driver.execute_script("return true;")
+                logger.info(f"{timestamp} Драйвер в порядке")
+                current_time = time.time()
+                if current_time - last_cache_clear_time >= 7200:  # Очистка кэша каждые 2 часа
+                    clear_browser_cache()
+                    last_cache_clear_time = current_time
+            except Exception as e:
+                logger.error(f"{timestamp} Драйвер не отвечает: {e}")
+                try:
+                    driver.refresh()
+                    logger.info(f"{timestamp} Страница обновлена для восстановления")
+                except:
+                    logger.error(f"{timestamp} Не удалось обновить страницу")
+            finally:
+                driver_lock.release()
+        else:
+            logger.info(f"{timestamp} Драйвер занят, пропускаю проверку")
+
+def main():
+    logger.info("Запуск бота...")
+    global driver
+    driver = init_driver()
+    if not driver:
+        logger.error("Не удалось инициализировать браузер")
+        return
+    monitor_thread = threading.Thread(target=monitor_driver, daemon=True)
+    monitor_thread.start()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("login", login))
+    app.add_handler(CommandHandler("add", add_user))
+    app.add_handler(CommandHandler("send", send_message))
+    app.add_handler(CommandHandler("list", list_messages))
+    app.add_handler(CommandHandler("translate", translate_text))
+    app.add_handler(CommandHandler("restart", restart_driver))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_button))
+    app.job_queue.run_repeating(background_response_checker, interval=300, first=10)
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
